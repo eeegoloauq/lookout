@@ -16,8 +16,8 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-go@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version-file: go.mod
           cache: true
@@ -38,16 +38,16 @@ jobs:
       # The release notes are the message of the annotated tag; the generated
       # commit list is appended after them.
       - id: notes
-        uses: eeegoloauq/.github/actions/tag-release-notes@main
+        uses: eeegoloauq/.github/actions/tag-release-notes@5f3b2b0a692f0af36c85af7210407a866b68e0ee # main
 
-      - uses: softprops/action-gh-release@v3
+      - uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3
         with:
           files: dist/*
           body_path: ${{ steps.notes.outputs.path }}
           generate_release_notes: true
 
   image:
-    uses: eeegoloauq/.github/.github/workflows/ghcr-publish.yml@main
+    uses: eeegoloauq/.github/.github/workflows/ghcr-publish.yml@5f3b2b0a692f0af36c85af7210407a866b68e0ee # main
     permissions:
       contents: read
       packages: write
