@@ -13,6 +13,7 @@
 #   REPO         GitHub owner/name to fetch releases from
 #   BIN          path of the installed binary
 #   CONFIG       config the new binary is validated against
+#   ENV_FILE     optional env file sourced for config validation
 #   SERVICE      systemd unit to restart
 #   HEALTH_URL   URL that must answer after the restart
 #   BACKUP_DIR   where the replaced binaries are kept (last 3)
@@ -26,6 +27,7 @@ set -eu
 REPO=${REPO:-eeegoloauq/lookout}
 BIN=${BIN:-/usr/bin/lookout}
 CONFIG=${CONFIG:-/etc/lookout/config.yaml}
+ENV_FILE=${ENV_FILE:-/etc/lookout/lookout.env}
 SERVICE=${SERVICE:-lookout}
 HEALTH_URL=${HEALTH_URL:-http://127.0.0.1:5665/healthz}
 BACKUP_DIR=${BACKUP_DIR:-/var/backups/lookout}
@@ -41,7 +43,7 @@ while [ $# -gt 0 ]; do
 	--force) force=yes ;;
 	--dry-run) dryrun=yes ;;
 	--tag) shift; tag=${1:-} ;;
-	-h|--help) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+	-h|--help) sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
 	*) echo "unknown argument: $1" >&2; exit 2 ;;
 	esac
 	shift
@@ -94,8 +96,17 @@ fetch "$base/SHA256SUMS" "$tmp/SHA256SUMS" || die "downloading SHA256SUMS failed
 chmod +x "$tmp/$asset"
 
 # Pre-flight: a config the new binary rejects is a failed update, not a
-# restart loop discovered at 2am.
-"$tmp/$asset" validate "$CONFIG" >/dev/null || die "$tag rejects $CONFIG — nothing was changed"
+# restart loop discovered at 2am. Source ENV_FILE in a subshell so ${VAR}
+# placeholders expand during manual runs as well as systemd timer runs.
+(
+	if [ -n "$ENV_FILE" ] && [ -r "$ENV_FILE" ]; then
+		set -a
+		# shellcheck disable=SC1090
+		. "$ENV_FILE"
+		set +a
+	fi
+	"$tmp/$asset" validate "$CONFIG" >/dev/null
+) || die "$tag rejects $CONFIG — nothing was changed"
 
 mkdir -p "$BACKUP_DIR"
 backup=$BACKUP_DIR/lookout-$(date +%Y%m%d%H%M%S)

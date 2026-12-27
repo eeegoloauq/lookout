@@ -155,15 +155,9 @@ func (d *Domain) lookup(ctx context.Context, name string) (registry.Record, erro
 		if err == nil {
 			return rec, nil
 		}
-		// 404 / parse / transport: fall through to WHOIS. A TLD in
-		// the bootstrap can still refuse a particular name.
-		if !isUnavailable(err) {
-			// Keep going; WHOIS may still know the date.
-		} else {
-			// Transport failed. Try WHOIS before giving up: .ru
-			// is not in the bootstrap, but a listed TLD with a
-			// dead RDAP host should still be askable over 43.
-		}
+		// 404, parse, or transport failure: fall through to WHOIS on TCP/43,
+		// which may still answer for a TLD whose RDAP endpoint refused or
+		// failed to respond.
 	}
 	return d.whois(ctx, name, tld)
 }

@@ -32,9 +32,17 @@ type MuteResponse struct {
 	Error   string     `json:"error,omitempty"`
 }
 
+const maxMuteBody = 4 << 10
+
 func (s *server) mute(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxMuteBody)
 	var req MuteRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeJSON(w, http.StatusRequestEntityTooLarge, MuteResponse{Error: "request body too large"})
+			return
+		}
 		writeJSON(w, http.StatusBadRequest, MuteResponse{Error: "body is not valid JSON"})
 		return
 	}
@@ -55,8 +63,14 @@ func (s *server) mute(w http.ResponseWriter, r *http.Request) {
 func (s *server) unmute(w http.ResponseWriter, r *http.Request) {
 	var req UnmuteRequest
 	if r.Body != nil {
+		r.Body = http.MaxBytesReader(w, r.Body, maxMuteBody)
 		dec := json.NewDecoder(r.Body)
 		if err := dec.Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+			var maxErr *http.MaxBytesError
+			if errors.As(err, &maxErr) {
+				writeJSON(w, http.StatusRequestEntityTooLarge, MuteResponse{Error: "request body too large"})
+				return
+			}
 			writeJSON(w, http.StatusBadRequest, MuteResponse{Error: "body is not valid JSON"})
 			return
 		}

@@ -875,3 +875,113 @@ var errUnavailable = errString("telegram unreachable")
 type errString string
 
 func (e errString) Error() string { return string(e) }
+
+func TestRecordDayPersistsOnCheckpointAndShutdownNotPerProbe(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cfg := testConfig(t, `
+checks:
+  - name: Alpha
+    group: Core
+    type: domain
+    domain: alpha.invalid
+    interval: 1h
+    timeout: 5s
+`)
+		// Pre-seed DomainUnknownSince so the startup OutcomeUnknown probe does
+		// not mutate CheckState; only recordDay marks daysDirty.
+		start := time.Now()
+		store := state.NewStore(cfg.StateFile)
+		if err := store.Save(state.Snapshot{
+			Version: state.SnapshotVersion,
+			Checks: map[string]state.CheckState{
+				"Alpha": {Status: state.StatusUnknown, DomainUnknownSince: start.Add(-time.Minute)},
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		p := newFakeProber()
+		p.outcome = func(string, int) check.Outcome { return check.OutcomeUnknown }
+		m := New(cfg, p, WithLogger(quietLogger()))
+
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() { done <- m.Run(ctx) }()
+		stopped := false
+		defer func() {
+			if !stopped {
+				cancel()
+				<-done
+			}
+		}()
+
+		// Startup probe ran immediately and called recordDay (setting acc.Date);
+		// before the 5m checkpoint, Days must not trigger an immediate disk write.
+		time.Sleep(time.Minute)
+		synctest.Wait()
+		snap, err := store.Load()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if snap.Days["Alpha"].Date != "" {
+			t.Fatalf("probe triggered immediate state write for Days (%+v), want deferred", snap.Days["Alpha"])
+		}
+
+		// Record a normal sample via recordDay; still no immediate disk write.
+		m.recordDay(cfg.Checks[0], check.Result{Name: "Alpha", At: time.Now(), Outcome: check.OutcomeUp, Duration: 10 * time.Millisecond}, 0)
+		snap, err = store.Load()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if snap.Days["Alpha"].Samples != 0 {
+			t.Fatalf("recordDay triggered immediate disk write (%d samples), want 0 before checkpoint", snap.Days["Alpha"].Samples)
+		}
+
+		// Crossing the 5m checkpoint persists Days to state.json.
+		time.Sleep(4*time.Minute + time.Second)
+		synctest.Wait()
+		snap, err = store.Load()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if snap.Days["Alpha"].Samples != 1 {
+			t.Fatalf("days after 5m checkpoint = %d samples, want 1", snap.Days["Alpha"].Samples)
+		}
+
+		// A real save (such as Mute) piggybacks dirty Days.
+		m.recordDay(cfg.Checks[0], check.Result{Name: "Alpha", At: time.Now(), Outcome: check.OutcomeUp, Duration: 10 * time.Millisecond}, 0)
+		if _, err := m.Mute(10*time.Minute, "", "Alpha"); err != nil {
+			t.Fatal(err)
+		}
+		snap, err = store.Load()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if snap.Days["Alpha"].Samples != 2 {
+			t.Fatalf("days after piggybacked Mute save = %d samples, want 2", snap.Days["Alpha"].Samples)
+		}
+
+		// Another day sample before the next checkpoint is deferred until shutdown.
+		m.recordDay(cfg.Checks[0], check.Result{Name: "Alpha", At: time.Now(), Outcome: check.OutcomeUp, Duration: 10 * time.Millisecond}, 0)
+		snap, err = store.Load()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if snap.Days["Alpha"].Samples != 2 {
+			t.Fatalf("recordDay triggered immediate disk write (%d samples), want 2", snap.Days["Alpha"].Samples)
+		}
+
+		cancel()
+		stopped = true
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+		snap, err = store.Load()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if snap.Days["Alpha"].Samples != 3 {
+			t.Fatalf("days after shutdown = %d samples, want 3", snap.Days["Alpha"].Samples)
+		}
+	})
+}

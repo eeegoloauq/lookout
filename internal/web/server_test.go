@@ -652,6 +652,18 @@ func TestMuteRejectsBadDuration(t *testing.T) {
 	}
 }
 
+func TestMuteAndUnmuteRejectOversizedBody(t *testing.T) {
+	h := New(testMonitor(t, twoChecks), "test", "")
+	big := `{"for":"30m","check":"` + strings.Repeat("a", 5<<10) + `"}`
+	for _, path := range []string{"/api/mute", "/api/unmute"} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, localPost(path, big))
+		if rec.Code != http.StatusRequestEntityTooLarge {
+			t.Errorf("%s oversized body = %d, want %d", path, rec.Code, http.StatusRequestEntityTooLarge)
+		}
+	}
+}
+
 func TestUnknownPathIs404(t *testing.T) {
 	rec := get(t, New(testMonitor(t, twoChecks), "test", ""), "/nope")
 	if rec.Code != http.StatusNotFound {

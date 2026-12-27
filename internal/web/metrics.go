@@ -12,12 +12,12 @@ import (
 	"github.com/eeegoloauq/lookout/internal/state"
 )
 
-// Prometheus names follow the checker vocabulary in docs/research.md
-// §1.5 (Blackbox: probe_success / probe_duration_seconds as gauges of
-// the last result) and §4.1 (lookout_undelivered_alert_age_seconds).
-// They are prefixed so they cannot collide with a real Blackbox scrape
-// of the same Prometheus. Certificate and domain gauges are omitted
-// until a value has been observed — emitting 0 would page as "expired".
+// Prometheus metric names follow Blackbox conventions (probe_success and
+// probe_duration_seconds as gauges of the last result) plus outbox health
+// gauges (lookout_undelivered_alert_age_seconds), prefixed with lookout_
+// so they cannot collide with a real Blackbox scrape. Certificate and
+// domain gauges are omitted until a value has been observed — emitting 0
+// would page as "expired".
 
 func (s *server) metrics(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")

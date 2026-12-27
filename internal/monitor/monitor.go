@@ -26,6 +26,12 @@ import (
 // the same time.
 const maxConcurrentProbes = 8
 
+// daysCheckpointEvery is how often in-progress daily accumulators are
+// checkpointed to the state file when no other durable state changed.
+// Real state/outbox/hold/ping/heartbeat saves, midnight rolls and shutdown
+// persist Days immediately.
+const daysCheckpointEvery = 5 * time.Minute
+
 // Prober executes one check.
 type Prober interface {
 	Probe(ctx context.Context, c config.Check) check.Result
@@ -362,7 +368,7 @@ func (m *Monitor) probe(ctx context.Context, c config.Check) {
 		m.emit(ev)
 	}
 	m.recordDay(c, res, incidents)
-	if m.machine.Dirty() || (m.pipeline != nil && m.pipeline.Dirty()) || registryDirty(m.prober) || m.book.Dirty() || m.pings.Dirty() || m.daysAreDirty() || m.heartbeatDirty() {
+	if m.machine.Dirty() || (m.pipeline != nil && m.pipeline.Dirty()) || registryDirty(m.prober) || m.book.Dirty() || m.pings.Dirty() || m.heartbeatDirty() {
 		m.save()
 	}
 }
@@ -636,6 +642,7 @@ func (m *Monitor) recordDay(c config.Check, res check.Result, incidents int) {
 	m.daysMu.Unlock()
 	if ok {
 		m.flushDay(c.Name, c.Group, rolled)
+		m.save()
 	}
 }
 
@@ -720,18 +727,24 @@ func (m *Monitor) nudgeHolds() {
 
 func (m *Monitor) watchDays(ctx context.Context) {
 	m.rollDays(time.Now())
+	checkpoint := time.NewTicker(daysCheckpointEvery)
+	defer checkpoint.Stop()
+	midnight := time.NewTimer(time.Until(history.NextUTCMidnight(time.Now())))
+	defer midnight.Stop()
 	for {
-		next := history.NextUTCMidnight(time.Now())
-		timer := time.NewTimer(time.Until(next))
 		select {
 		case <-ctx.Done():
-			timer.Stop()
 			return
-		case <-timer.C:
+		case <-checkpoint.C:
+			if m.daysAreDirty() {
+				m.save()
+			}
+		case <-midnight.C:
 			m.rollDays(time.Now())
 			if err := m.samples.Prune(time.Now()); err != nil {
 				m.log.Error("could not prune samples", "path", m.samples.Path(), "err", err)
 			}
+			midnight.Reset(time.Until(history.NextUTCMidnight(time.Now())))
 		}
 	}
 }

@@ -80,7 +80,10 @@ func (p *HTTP) Probe(ctx context.Context, c config.Check) check.Result {
 		req.Header.Set(name, value)
 	}
 
-	client, slot := p.clientFor(req)
+	client, slot, closeIdle := p.clientFor(req)
+	if closeIdle != nil {
+		defer closeIdle()
+	}
 	// The address is taken from the connection rather than resolved again:
 	// a second lookup could answer differently from the one that was used.
 	var remote string
@@ -140,12 +143,12 @@ func (p *HTTP) Probe(ctx context.Context, c config.Check) check.Result {
 }
 
 // clientFor returns a client that captures the leaf certificate of an
-// https handshake *before* verification runs. An expired or mismatched
-// cert still fails the probe, but the NotAfter is available for the
-// expiry alert that would otherwise be silent (research O16).
-func (p *HTTP) clientFor(req *http.Request) (*http.Client, *certSlot) {
+// https handshake before verification runs. An expired or mismatched
+// cert still fails the probe, but NotAfter is preserved so certificate
+// expiry alerts are never silenced by a failing handshake.
+func (p *HTTP) clientFor(req *http.Request) (*http.Client, *certSlot, func()) {
 	if req.URL == nil || req.URL.Scheme != "https" {
-		return p.client, nil
+		return p.client, nil, nil
 	}
 	base, _ := p.client.Transport.(*http.Transport)
 	if base == nil {
@@ -156,35 +159,37 @@ func (p *HTTP) clientFor(req *http.Request) (*http.Client, *certSlot) {
 	if transport.TLSClientConfig != nil {
 		cfg = transport.TLSClientConfig.Clone()
 	}
-	slot := &certSlot{}
-	serverName := cfg.ServerName
-	if serverName == "" {
-		serverName = req.URL.Hostname()
+	fallbackHost := cfg.ServerName
+	if fallbackHost == "" {
+		fallbackHost = req.URL.Hostname()
 	}
+	slot := &certSlot{hopHost: fallbackHost}
 	skip := cfg.InsecureSkipVerify
 	roots := cfg.RootCAs
 	cfg.InsecureSkipVerify = true
-	cfg.VerifyPeerCertificate = func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
-		if len(rawCerts) == 0 {
+	cfg.VerifyPeerCertificate = nil
+	cfg.VerifyConnection = func(cs tls.ConnectionState) error {
+		if len(cs.PeerCertificates) == 0 {
 			return errors.New("tls: peer didn't provide a certificate")
 		}
-		cert, err := x509.ParseCertificate(rawCerts[0])
-		if err != nil {
-			return err
-		}
-		slot.set(cert)
+		leaf := cs.PeerCertificates[0]
+		slot.set(leaf)
 		if skip {
 			return nil
 		}
 		intermediates := x509.NewCertPool()
-		for _, der := range rawCerts[1:] {
-			c, err := x509.ParseCertificate(der)
-			if err != nil {
-				continue
-			}
+		for _, c := range cs.PeerCertificates[1:] {
 			intermediates.AddCert(c)
 		}
-		_, err = cert.Verify(x509.VerifyOptions{
+		// cs.ServerName carries the per-hop SNI hostname set by net/http,
+		// so cross-host HTTPS redirects verify each hop against its own
+		// name. IP literals are omitted from SNI per RFC 6066, so fall
+		// back to the current hop's host for IP SAN verification.
+		serverName := cs.ServerName
+		if serverName == "" {
+			serverName = slot.host()
+		}
+		_, err := leaf.Verify(x509.VerifyOptions{
 			DNSName:       serverName,
 			Intermediates: intermediates,
 			Roots:         roots,
@@ -192,17 +197,29 @@ func (p *HTTP) clientFor(req *http.Request) (*http.Client, *certSlot) {
 		return err
 	}
 	transport.TLSClientConfig = cfg
+	checkRedirect := func(next *http.Request, via []*http.Request) error {
+		if p.client.CheckRedirect != nil {
+			if err := p.client.CheckRedirect(next, via); err != nil {
+				return err
+			}
+		} else if len(via) >= 10 {
+			return errors.New("stopped after 10 redirects")
+		}
+		slot.setHost(next.URL.Hostname())
+		return nil
+	}
 	return &http.Client{
 		Transport:     transport,
-		CheckRedirect: p.client.CheckRedirect,
+		CheckRedirect: checkRedirect,
 		Jar:           p.client.Jar,
 		Timeout:       p.client.Timeout,
-	}, slot
+	}, slot, transport.CloseIdleConnections
 }
 
 type certSlot struct {
-	mu   sync.Mutex
-	leaf *x509.Certificate
+	mu      sync.Mutex
+	leaf    *x509.Certificate
+	hopHost string
 }
 
 func (s *certSlot) set(c *x509.Certificate) {
@@ -215,6 +232,18 @@ func (s *certSlot) get() *x509.Certificate {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.leaf
+}
+
+func (s *certSlot) setHost(h string) {
+	s.mu.Lock()
+	s.hopHost = h
+	s.mu.Unlock()
+}
+
+func (s *certSlot) host() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.hopHost
 }
 
 // transportError turns a client error into a short, secret-free sentence.

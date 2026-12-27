@@ -9,4 +9,5 @@ Type=oneshot
 # Root, because it replaces the binary and restarts the unit. The update
 # script does the checking: checksum, then the config, then /healthz, and it
 # puts the previous binary back if the new one does not answer.
+EnvironmentFile=-/etc/lookout/lookout.env
 ExecStart=/usr/local/bin/lookout-update

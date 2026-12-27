@@ -7,7 +7,7 @@
 #   lookout validate config.yaml    # checks everything before the process starts
 #   lookout run config.yaml
 #
-# Recurring quiet windows (SPEC §8). Probes keep running; only delivery
+# Recurring quiet windows. Probes keep running; only delivery
 # is suppressed. every: omitted means every day. Timezone defaults to UTC.
 # Ad-hoc mutes: lookout mute --for 30m --group Public
 mute:
