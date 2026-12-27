@@ -985,3 +985,115 @@ checks:
 		}
 	})
 }
+
+func TestDependsOnSuppressesDependentAlertsWhileRecordingHistory(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cfg := testConfig(t, `
+alerting:
+  batch_window: 30s
+checks:
+  - name: WAN
+    group: Core
+    type: http
+    url: http://wan.invalid
+    interval: 60s
+    timeout: 5s
+    failure_threshold: 2
+    success_threshold: 2
+  - name: Public
+    group: Public
+    type: http
+    url: http://public.invalid
+    interval: 60s
+    timeout: 5s
+    failure_threshold: 2
+    success_threshold: 2
+    depends_on: WAN
+`)
+		var phaseMu sync.Mutex
+		mode := "up"
+		setMode := func(s string) {
+			phaseMu.Lock()
+			mode = s
+			phaseMu.Unlock()
+		}
+
+		p := newFakeProber()
+		p.outcome = func(name string, _ int) check.Outcome {
+			phaseMu.Lock()
+			cur := mode
+			phaseMu.Unlock()
+			switch cur {
+			case "wan_down":
+				return check.OutcomeDown
+			case "public_only_down":
+				if name == "Public" {
+					return check.OutcomeDown
+				}
+				return check.OutcomeUp
+			default:
+				return check.OutcomeUp
+			}
+		}
+
+		n := &recordingNotifier{}
+		m := New(cfg, p, WithLogger(quietLogger()), WithNotifier(n))
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() { done <- m.Run(ctx) }()
+		defer func() {
+			cancel()
+			<-done
+		}()
+
+		// 1. Both start healthy.
+		time.Sleep(3 * time.Minute)
+		synctest.Wait()
+		if got := n.got(); len(got) != 0 {
+			t.Fatalf("unexpected alerts while healthy: %v", got)
+		}
+
+		// 2. WAN + Public both drop -> only WAN alerts; Public is suppressed
+		//    but still probed and recorded in state and history.
+		setMode("wan_down")
+		time.Sleep(5 * time.Minute)
+		synctest.Wait()
+		got := n.got()
+		if len(got) != 1 || !strings.Contains(got[0], "WAN is down") || strings.Contains(got[0], "Public") {
+			t.Fatalf("during WAN outage delivered %v, want only WAN is down", got)
+		}
+		if m.Machine().Status("Public") != state.StatusDown {
+			t.Errorf("Public status = %q, want down", m.Machine().Status("Public"))
+		}
+		ring, ok := m.History().Ring("Public")
+		if !ok || ring.Len() == 0 {
+			t.Fatal("Public history must keep recording while suppressed")
+		}
+
+		// 3. Both recover -> only WAN recovers; no phantom Public recovery.
+		setMode("up")
+		time.Sleep(5 * time.Minute)
+		synctest.Wait()
+		got = n.got()
+		if len(got) != 2 || !strings.Contains(got[1], "WAN is back") || strings.Contains(got[1], "Public") {
+			t.Fatalf("after WAN recovery delivered %v, want only WAN is back", got)
+		}
+
+		// 4. Independent Public outage while WAN is healthy -> Public alerts down & up.
+		setMode("public_only_down")
+		time.Sleep(5 * time.Minute)
+		synctest.Wait()
+		got = n.got()
+		if len(got) != 3 || !strings.Contains(got[2], "Public is down") {
+			t.Fatalf("independent Public outage delivered %v, want Public is down", got)
+		}
+
+		setMode("up")
+		time.Sleep(5 * time.Minute)
+		synctest.Wait()
+		got = n.got()
+		if len(got) != 4 || !strings.Contains(got[3], "Public is back") {
+			t.Fatalf("independent Public recovery delivered %v, want Public is back", got)
+		}
+	})
+}

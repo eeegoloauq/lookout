@@ -384,3 +384,163 @@ func TestOpenIncidentIsNotLoggedYet(t *testing.T) {
 		t.Error("the open incident lost its start")
 	}
 }
+
+func TestDependsOnSuppressesDownAndPhantomUp(t *testing.T) {
+	wan := testCheck()
+	wan.Name = "WAN"
+	site := testCheck()
+	site.Name = "Site"
+	site.DependsOn = []string{"WAN"}
+
+	m := NewMachine()
+	m.SetDependencies(map[string][]string{"Site": {"WAN"}})
+
+	// Both start healthy.
+	feed(m, wan, "UU")
+	feed(m, site, "UU")
+
+	// WAN drops -> WAN alerts.
+	wanDown := feedFrom(m, wan, "DDD", epoch.Add(10*time.Minute))
+	if len(wanDown) != 1 || wanDown[0].Kind != EventDown || !wanDown[0].Alert {
+		t.Fatalf("WAN down = %+v, want alerting EventDown", wanDown)
+	}
+
+	// Site drops while WAN is down -> state still becomes StatusDown, alert suppressed.
+	siteDown := feedFrom(m, site, "DDD", epoch.Add(10*time.Minute))
+	if len(siteDown) != 1 || siteDown[0].Kind != EventDown {
+		t.Fatalf("Site down = %+v, want one EventDown", siteDown)
+	}
+	if siteDown[0].Alert {
+		t.Error("Site EventDown must be suppressed while WAN is down")
+	}
+	if siteDown[0].SuppressedBy != "WAN" {
+		t.Errorf("SuppressedBy = %q, want WAN", siteDown[0].SuppressedBy)
+	}
+	if m.Status("Site") != StatusDown {
+		t.Errorf("Site status = %q, want down", m.Status("Site"))
+	}
+
+	// WAN recovers first -> WAN alerts UP.
+	wanUp := feedFrom(m, wan, "UU", epoch.Add(20*time.Minute))
+	if len(wanUp) != 1 || wanUp[0].Kind != EventUp || !wanUp[0].Alert {
+		t.Fatalf("WAN up = %+v, want alerting EventUp", wanUp)
+	}
+
+	// Site recovers next -> no phantom UP because its DOWN was suppressed.
+	siteUp := feedFrom(m, site, "UU", epoch.Add(21*time.Minute))
+	if len(siteUp) != 1 || siteUp[0].Kind != EventUp {
+		t.Fatalf("Site up = %+v, want one EventUp", siteUp)
+	}
+	if siteUp[0].Alert {
+		t.Error("Site EventUp must be suppressed when its DOWN alert was suppressed")
+	}
+
+	// Independent Site outage while WAN is healthy -> alerts both DOWN and UP.
+	siteDown2 := feedFrom(m, site, "DDD", epoch.Add(30*time.Minute))
+	if len(siteDown2) != 1 || !siteDown2[0].Alert {
+		t.Fatalf("independent Site down = %+v, want Alert=true", siteDown2)
+	}
+	siteUp2 := feedFrom(m, site, "UU", epoch.Add(35*time.Minute))
+	if len(siteUp2) != 1 || !siteUp2[0].Alert {
+		t.Fatalf("independent Site up = %+v, want Alert=true", siteUp2)
+	}
+}
+
+func TestDependsOnAvoidsOneTickRaceOnParentConsecutiveFailures(t *testing.T) {
+	wan := testCheck()
+	wan.Name = "WAN"
+	wan.FailureThreshold = 3
+	site := testCheck()
+	site.Name = "Site"
+	site.FailureThreshold = 1
+	site.DependsOn = []string{"WAN"}
+
+	m := NewMachine()
+	feed(m, wan, "UU")
+	feed(m, site, "UU")
+
+	// WAN has only 1 consecutive failure (still StatusUp).
+	feedFrom(m, wan, "D", epoch.Add(5*time.Minute))
+	if m.Status("WAN") != StatusUp {
+		t.Fatalf("WAN status = %q, want up after 1 failure", m.Status("WAN"))
+	}
+
+	// Site fails immediately (threshold=1) -> still suppressed because WAN has consecutive failures.
+	siteDown := feedFrom(m, site, "D", epoch.Add(5*time.Minute))
+	if len(siteDown) != 1 || siteDown[0].Kind != EventDown {
+		t.Fatalf("Site down = %+v, want EventDown", siteDown)
+	}
+	if siteDown[0].Alert || siteDown[0].SuppressedBy != "WAN" {
+		t.Fatalf("expected suppression by WAN on 1-tick race, got Alert=%v SuppressedBy=%q", siteDown[0].Alert, siteDown[0].SuppressedBy)
+	}
+}
+
+func TestDependsOnSuppressesUnstableUpAndStillDownWhileParentImpaired(t *testing.T) {
+	wan := testCheck()
+	wan.Name = "WAN"
+	site := testCheck()
+	site.Name = "Site"
+	site.DependsOn = []string{"WAN"}
+	site.Instability = config.Instability{Failures: 2, Window: 4, Cooldown: time.Hour}
+
+	m := NewMachine()
+	m.SetReminders([]time.Duration{time.Hour})
+	feed(m, wan, "UU")
+	feed(m, site, "UU")
+
+	// Parent down -> flapping child is suppressed.
+	feedFrom(m, wan, "DDD", epoch.Add(5*time.Minute))
+	evs := feedFrom(m, site, "DUD", epoch.Add(10*time.Minute))
+	foundUnstable := false
+	for _, ev := range evs {
+		if ev.Kind == EventUnstable {
+			foundUnstable = true
+			if ev.Alert || ev.SuppressedBy != "WAN" {
+				t.Errorf("unstable event = %+v, want suppressed by WAN", ev)
+			}
+		}
+	}
+	if !foundUnstable {
+		t.Fatalf("expected EventUnstable, got %+v", evs)
+	}
+
+	// Child confirms down, then crosses 1h reminder while parent still down -> reminder suppressed.
+	feedFrom(m, site, "DDD", epoch.Add(20*time.Minute))
+	rem := m.Observe(site, check.Result{Name: site.Name, At: epoch.Add(90 * time.Minute), Outcome: check.OutcomeDown})
+	if len(rem) != 1 || rem[0].Kind != EventStillDown || rem[0].Alert || rem[0].SuppressedBy != "WAN" {
+		t.Fatalf("reminder while parent down = %+v, want suppressed EventStillDown", rem)
+	}
+
+	// Child recovers while parent is still down -> EventUp suppressed.
+	up := feedFrom(m, site, "UU", epoch.Add(95*time.Minute))
+	if len(up) != 1 || up[0].Kind != EventUp || up[0].Alert || up[0].SuppressedBy != "WAN" {
+		t.Fatalf("up while parent down = %+v, want suppressed EventUp", up)
+	}
+}
+
+func TestDependsOnTransitiveAndMultipleParents(t *testing.T) {
+	wan := testCheck()
+	wan.Name = "WAN"
+	vpn := testCheck()
+	vpn.Name = "VPN"
+	vpn.DependsOn = []string{"WAN"}
+	site := testCheck()
+	site.Name = "Site"
+	site.DependsOn = []string{"VPN"}
+
+	m := NewMachine()
+	m.SetDependencies(map[string][]string{
+		"VPN":  {"WAN"},
+		"Site": {"VPN"},
+	})
+	feed(m, wan, "UU")
+	feed(m, vpn, "UU")
+	feed(m, site, "UU")
+
+	// Only WAN is down; VPN has not failed yet. Site must still be suppressed transitively.
+	feedFrom(m, wan, "DDD", epoch.Add(5*time.Minute))
+	siteDown := feedFrom(m, site, "DDD", epoch.Add(6*time.Minute))
+	if len(siteDown) != 1 || siteDown[0].Alert || siteDown[0].SuppressedBy != "WAN" {
+		t.Fatalf("transitive suppression = %+v, want Alert=false SuppressedBy=WAN", siteDown)
+	}
+}

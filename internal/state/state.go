@@ -71,6 +71,10 @@ type CheckState struct {
 	// same reason UnstableNoticeAt is: a restart must not re-page.
 	DownNoticeAt  time.Time `json:"down_notice_at,omitzero"`
 	DownReminders int       `json:"down_reminders,omitempty"`
+	// DownSuppressed records that the current outage's DOWN alert was
+	// suppressed because a dependency was impaired, so recovery does not
+	// send a phantom UP for an unannounced outage.
+	DownSuppressed bool `json:"down_suppressed,omitempty"`
 
 	// ZoneSnapshot is the last decoded DNS answer set. The first
 	// successful decode is a baseline, not a drift.

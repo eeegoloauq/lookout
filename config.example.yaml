@@ -142,6 +142,9 @@ checks:
     type: dns
     host: service.example
     query_type: MX
+    # Suppress alerts when a parent check is down or failing (single name or
+    # list, e.g. [Router, WAN]). Probes and history keep running.
+    depends_on: Router
     # resolver: 192.0.2.53   # optional; default is the system nameserver
     expect:
       rcode: NOERROR

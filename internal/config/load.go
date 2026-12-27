@@ -106,6 +106,7 @@ type fileCheck struct {
 	Grace            *string           `yaml:"grace"`
 	Token            *string           `yaml:"token"`
 	Expect           *fileExpect       `yaml:"expect"`
+	DependsOn        any               `yaml:"depends_on"`
 	Alert            *bool             `yaml:"alert"`
 	FailureThreshold *int              `yaml:"failure_threshold"`
 	SuccessThreshold *int              `yaml:"success_threshold"`
@@ -278,6 +279,8 @@ func resolve(c *collector, raw *fileConfig) *Config {
 		}
 		cfg.Checks = append(cfg.Checks, chk)
 	}
+	validateDependencies(c, cfg.Checks, seen)
+
 	// Every site implies watching the name it lives on (registration.go).
 	// Derived checks are appended last so an explicit one always wins.
 	cfg.Checks = append(cfg.Checks, derivedRegistrations(cfg.Checks, def, cfg.RegistrationGroup)...)
@@ -286,6 +289,104 @@ func resolve(c *collector, raw *fileConfig) *Config {
 
 	cfg.Mute = resolveMute(c, raw.Mute, seen)
 	return cfg
+}
+
+func resolveDependsOn(c *collector, path string, raw any) []string {
+	switch v := raw.(type) {
+	case string:
+		name := strings.TrimSpace(v)
+		if name == "" {
+			c.addf(path, "depends_on entry is empty")
+			return nil
+		}
+		return []string{name}
+	case []any:
+		if len(v) == 0 {
+			return nil
+		}
+		out := make([]string, 0, len(v))
+		seen := make(map[string]bool, len(v))
+		for i, item := range v {
+			ip := fmt.Sprintf("%s[%d]", path, i)
+			s, ok := item.(string)
+			if !ok {
+				c.addf(ip, "depends_on entries must be check names (strings)")
+				continue
+			}
+			name := strings.TrimSpace(s)
+			if name == "" {
+				c.addf(ip, "depends_on entry is empty")
+				continue
+			}
+			if seen[name] {
+				c.addf(ip, "duplicate dependency %q", name)
+				continue
+			}
+			seen[name] = true
+			out = append(out, name)
+		}
+		return out
+	default:
+		c.addf(path, "depends_on must be a check name or list of check names")
+		return nil
+	}
+}
+
+func validateDependencies(c *collector, checks []Check, index map[string]int) {
+	adj := make(map[string][]string, len(checks))
+	for i, chk := range checks {
+		if len(chk.DependsOn) == 0 {
+			continue
+		}
+		path := fmt.Sprintf("checks[%d].depends_on", i)
+		for _, dep := range chk.DependsOn {
+			if dep == chk.Name {
+				c.addf(path, "check %q cannot depend on itself", chk.Name)
+				continue
+			}
+			if _, ok := index[dep]; !ok {
+				c.addf(path, "depends_on references unknown check %q", dep)
+				continue
+			}
+			if chk.Name != "" {
+				adj[chk.Name] = append(adj[chk.Name], dep)
+			}
+		}
+	}
+
+	const (
+		unvisited = 0
+		visiting  = 1
+		visited   = 2
+	)
+	color := make(map[string]int, len(checks))
+	stack := make([]string, 0, len(checks))
+	pos := make(map[string]int, len(checks))
+
+	var dfs func(u string)
+	dfs = func(u string) {
+		color[u] = visiting
+		pos[u] = len(stack)
+		stack = append(stack, u)
+		for _, v := range adj[u] {
+			switch color[v] {
+			case unvisited:
+				dfs(v)
+			case visiting:
+				cycle := append(append([]string(nil), stack[pos[v]:]...), v)
+				c.addf(fmt.Sprintf("checks[%d].depends_on", index[u]), "dependency cycle: %s", strings.Join(cycle, " -> "))
+			}
+		}
+		stack = stack[:len(stack)-1]
+		delete(pos, u)
+		color[u] = visited
+	}
+
+	for _, chk := range checks {
+		if chk.Name != "" && color[chk.Name] == unvisited {
+			dfs(chk.Name)
+		}
+	}
 }
 
 // resolveGroups validates the board's group order. A name nobody uses is an
@@ -792,6 +893,9 @@ func resolveCheck(c *collector, path string, rc fileCheck, chk Check, origin def
 		} else if v, ok := method(c, path+".method", *rc.Method); ok {
 			chk.Method = v
 		}
+	}
+	if rc.DependsOn != nil {
+		chk.DependsOn = resolveDependsOn(c, path+".depends_on", rc.DependsOn)
 	}
 	if rc.Alert != nil {
 		chk.Alert = *rc.Alert

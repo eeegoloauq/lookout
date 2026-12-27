@@ -29,6 +29,7 @@ const telegramMaxRunes = 4096
 // No Markdown is used: parse_mode would break on an arbitrary response body
 // that happens to contain * or `.
 func Format(events []state.Event) string {
+	events = collapseResolved(events)
 	switch len(events) {
 	case 0:
 		return ""
@@ -42,6 +43,55 @@ func Format(events []state.Event) string {
 		lines[i] = line(ev)
 	}
 	return fit(header, lines)
+}
+
+// collapseResolved folds a DOWN (plus any intervening STILL_DOWN reminders)
+// followed by an UP for the same check within one batch into the UP event.
+// When delivery is offline across an outage and its recovery, flushing both
+// produces redundant back-to-back DOWN + UP spam; collapsing leaves one
+// outage-duration notification.
+func collapseResolved(events []state.Event) []state.Event {
+	if len(events) < 2 {
+		return events
+	}
+	open := map[string][]int{}
+	drop := make([]bool, len(events))
+	out := append([]state.Event(nil), events...)
+
+	for i, ev := range out {
+		if ev.Check == "" {
+			continue
+		}
+		switch ev.Kind {
+		case state.EventDown:
+			open[ev.Check] = append(open[ev.Check], i)
+		case state.EventStillDown:
+			if idx, ok := open[ev.Check]; ok {
+				open[ev.Check] = append(idx, i)
+			}
+		case state.EventUp:
+			idx, ok := open[ev.Check]
+			if !ok {
+				continue
+			}
+			down := out[idx[0]]
+			for _, j := range idx {
+				drop[j] = true
+			}
+			delete(open, ev.Check)
+			if out[i].Downtime <= 0 && !down.At.IsZero() && out[i].At.After(down.At) {
+				out[i].Downtime = out[i].At.Sub(down.At)
+			}
+		}
+	}
+
+	kept := out[:0]
+	for i, ev := range out {
+		if !drop[i] {
+			kept = append(kept, ev)
+		}
+	}
+	return kept
 }
 
 // severity ranks an event so the message can lead with the worst of them.

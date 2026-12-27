@@ -317,3 +317,50 @@ func TestOutboxOnDiskSurvivesANewPipeline(t *testing.T) {
 		}
 	})
 }
+
+func TestOfflineOutboxFlushCollapsesDownAndUp(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		n := &fakeNotifier{err: errors.New("telegram unreachable")}
+		p := NewPipeline(n, 45*time.Second, quiet())
+		start(t, p)
+
+		down := ev(state.EventDown, "WAN", "Core")
+		p.Enqueue(down)
+		synctest.Wait()
+
+		// Delivery fails while uplink is down.
+		time.Sleep(45 * time.Second)
+		synctest.Wait()
+		if len(n.got()) != 0 {
+			t.Fatalf("delivered while offline: %v", n.got())
+		}
+
+		// Uplink recovers 5 minutes later; recovery enters the outbox before
+		// Telegram delivery succeeds.
+		time.Sleep(5 * time.Minute)
+		up := ev(state.EventUp, "WAN", "Core")
+		up.Downtime = 5 * time.Minute
+		up.Result.Outcome = check.OutcomeUp
+		up.Result.StatusCode = 200
+		up.Result.Failures = nil
+		p.Enqueue(up)
+		synctest.Wait()
+
+		// Telegram becomes reachable again; flush must collapse DOWN+UP into
+		// one recovery message and empty the outbox.
+		n.setErr(nil)
+		time.Sleep(backoffCap + time.Second)
+		synctest.Wait()
+
+		got := n.got()
+		if len(got) != 1 {
+			t.Fatalf("delivered %d messages, want 1: %v", len(got), got)
+		}
+		if got[0] != "✅ WAN is back, down for 5m" {
+			t.Fatalf("collapsed message = %q, want %q", got[0], "✅ WAN is back, down for 5m")
+		}
+		if pending := p.Items(); len(pending) != 0 {
+			t.Fatalf("outbox still holds %d items after flush", len(pending))
+		}
+	})
+}

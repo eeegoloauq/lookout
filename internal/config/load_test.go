@@ -796,3 +796,171 @@ func TestDuplicateGroupIsRejected(t *testing.T) {
 		t.Fatal("a group listed twice must not load")
 	}
 }
+
+func TestDependsOnSingleListForwardAndDiamond(t *testing.T) {
+	cfg := mustLoad(t, `
+checks:
+  - name: Site
+    type: http
+    url: http://site.invalid
+    depends_on: [VPN, Router]
+  - name: VPN
+    type: tcp
+    address: vpn.invalid:51820
+    depends_on: WAN
+  - name: Router
+    type: http
+    url: http://router.invalid
+    depends_on: WAN
+  - name: WAN
+    type: tcp
+    address: 192.0.2.1:443
+  - name: Standalone
+    type: http
+    url: http://solo.invalid
+    depends_on: []
+`)
+	if got := cfg.Checks[0].DependsOn; len(got) != 2 || got[0] != "VPN" || got[1] != "Router" {
+		t.Errorf("Site depends_on = %v, want [VPN Router]", got)
+	}
+	if got := cfg.Checks[1].DependsOn; len(got) != 1 || got[0] != "WAN" {
+		t.Errorf("VPN depends_on = %v, want [WAN]", got)
+	}
+	if got := cfg.Checks[4].DependsOn; len(got) != 0 {
+		t.Errorf("Standalone depends_on = %v, want empty", got)
+	}
+}
+
+func TestDependsOnValidationErrors(t *testing.T) {
+	tests := []struct {
+		name string
+		yaml string
+		want string
+	}{
+		{
+			name: "unknown check",
+			yaml: `
+checks:
+  - name: Site
+    type: http
+    url: http://site.invalid
+    depends_on: Missing
+`,
+			want: `unknown check "Missing"`,
+		},
+		{
+			name: "self dependency",
+			yaml: `
+checks:
+  - name: Site
+    type: http
+    url: http://site.invalid
+    depends_on: Site
+`,
+			want: `cannot depend on itself`,
+		},
+		{
+			name: "two-node cycle",
+			yaml: `
+checks:
+  - name: A
+    type: http
+    url: http://a.invalid
+    depends_on: B
+  - name: B
+    type: http
+    url: http://b.invalid
+    depends_on: A
+`,
+			want: "dependency cycle",
+		},
+		{
+			name: "three-node cycle",
+			yaml: `
+checks:
+  - name: A
+    type: http
+    url: http://a.invalid
+    depends_on: B
+  - name: B
+    type: http
+    url: http://b.invalid
+    depends_on: C
+  - name: C
+    type: http
+    url: http://c.invalid
+    depends_on: A
+`,
+			want: "dependency cycle",
+		},
+		{
+			name: "duplicate dependency",
+			yaml: `
+checks:
+  - name: WAN
+    type: tcp
+    address: 192.0.2.1:443
+  - name: Site
+    type: http
+    url: http://site.invalid
+    depends_on: [WAN, WAN]
+`,
+			want: `duplicate dependency "WAN"`,
+		},
+		{
+			name: "empty scalar",
+			yaml: `
+checks:
+  - name: Site
+    type: http
+    url: http://site.invalid
+    depends_on: ""
+`,
+			want: "depends_on entry is empty",
+		},
+		{
+			name: "empty list entry",
+			yaml: `
+checks:
+  - name: Site
+    type: http
+    url: http://site.invalid
+    depends_on: [""]
+`,
+			want: "depends_on entry is empty",
+		},
+		{
+			name: "invalid scalar type",
+			yaml: `
+checks:
+  - name: Site
+    type: http
+    url: http://site.invalid
+    depends_on: 123
+`,
+			want: "check name or list",
+		},
+		{
+			name: "invalid list element type",
+			yaml: `
+checks:
+  - name: Site
+    type: http
+    url: http://site.invalid
+    depends_on: [123]
+`,
+			want: "check names (strings)",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := Load("config.yaml", []byte(tc.yaml))
+			if err == nil {
+				t.Fatalf("expected error containing %q, got nil", tc.want)
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("error = %q, want substring %q", err.Error(), tc.want)
+			}
+		})
+	}
+}

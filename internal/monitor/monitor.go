@@ -135,6 +135,13 @@ func New(cfg *config.Config, prober Prober, opts ...Option) *Monitor {
 		opt(m)
 	}
 	m.machine.SetReminders(cfg.Alerting.Reminders)
+	deps := make(map[string][]string)
+	for _, c := range cfg.Checks {
+		if len(c.DependsOn) > 0 {
+			deps[c.Name] = c.DependsOn
+		}
+	}
+	m.machine.SetDependencies(deps)
 	// Rings exist before Run so the status API can answer immediately
 	// with "no samples" rather than pretending a check is missing.
 	for _, c := range cfg.Checks {
@@ -401,6 +408,9 @@ func (m *Monitor) emit(ev state.Event) {
 
 func (m *Monitor) logEvent(ev state.Event) {
 	attrs := []any{"check", ev.Check, "group", ev.Group, "alert", ev.Alert}
+	if ev.SuppressedBy != "" {
+		attrs = append(attrs, "suppressed_by", ev.SuppressedBy)
+	}
 	switch ev.Kind {
 	case state.EventDown:
 		attrs = append(attrs, "status", ev.Result.StatusCode, "reason", ev.Result.Reason())

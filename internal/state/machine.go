@@ -68,8 +68,11 @@ type Event struct {
 	// Alert carries the check's alert setting, which defaults to true. It
 	// travels with the event so that the decision is made from the config and
 	// not from the absence of one.
-	Alert  bool         `json:"alert"`
-	Result check.Result `json:"result"`
+	Alert bool `json:"alert"`
+	// SuppressedBy names the impaired parent dependency that suppressed
+	// alerting on this event, if any.
+	SuppressedBy string       `json:"suppressed_by,omitempty"`
+	Result       check.Result `json:"result"`
 
 	// Downtime is set on EventUp and EventStillDown: how long the incident
 	// has lasted so far.
@@ -131,9 +134,11 @@ type Machine struct {
 	// incident; the last value repeats. Empty means a state change is the
 	// only thing that ever notifies.
 	reminders []time.Duration
-	checks    map[string]*entry
-	dirty     bool
-	updated   time.Time
+	// deps maps a check name to its parent check names (config depends_on).
+	deps    map[string][]string
+	checks  map[string]*entry
+	dirty   bool
+	updated time.Time
 }
 
 // SetReminders installs the still-down schedule (config alerting.reminders).
@@ -141,6 +146,22 @@ func (m *Machine) SetReminders(d []time.Duration) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.reminders = append([]time.Duration(nil), d...)
+}
+
+// SetDependencies installs the check dependency graph (check -> parent names).
+func (m *Machine) SetDependencies(deps map[string][]string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if len(deps) == 0 {
+		m.deps = nil
+		return
+	}
+	m.deps = make(map[string][]string, len(deps))
+	for name, parents := range deps {
+		if len(parents) > 0 {
+			m.deps[name] = append([]string(nil), parents...)
+		}
+	}
 }
 
 type entry struct {
@@ -277,6 +298,8 @@ func (m *Machine) Observe(c config.Check, r check.Result) []Event {
 		}
 		e.observe(failed, c.Instability.Window)
 
+		impaired := m.impairedParentLocked(c.Name, c.DependsOn)
+
 		switch {
 		case failed && e.Status != StatusDown && e.ConsecutiveFailures >= c.FailureThreshold:
 			e.Status = StatusDown
@@ -287,18 +310,37 @@ func (m *Machine) Observe(c config.Check, r check.Result) []Event {
 			// A confirmed incident supersedes any instability notice: the operator
 			// is being told about this check already.
 			e.Unstable = false
-			event.Kind = EventDown
-			events = append(events, event)
+			ev := event
+			ev.Kind = EventDown
+			if impaired != "" {
+				ev.Alert = false
+				ev.SuppressedBy = impaired
+				e.DownSuppressed = true
+			} else {
+				e.DownSuppressed = false
+			}
+			events = append(events, ev)
 
 		case !failed && e.Status != StatusUp && e.ConsecutiveSuccesses >= c.SuccessThreshold:
 			wasDown := e.Status == StatusDown
+			wasSuppressed := e.DownSuppressed
 			e.Status = StatusUp
 			e.LastChange = r.At
+			e.DownSuppressed = false
 			if wasDown {
-				event.Kind = EventUp
-				event.Downtime = r.At.Sub(e.IncidentStart)
+				ev := event
+				ev.Kind = EventUp
+				ev.Downtime = r.At.Sub(e.IncidentStart)
+				if impaired != "" {
+					ev.Alert = false
+					ev.SuppressedBy = impaired
+				} else if wasSuppressed {
+					// The DOWN alert was suppressed while a parent was down;
+					// do not emit a phantom recovery for an unannounced outage.
+					ev.Alert = false
+				}
 				e.recordIncident(r.At)
-				events = append(events, event)
+				events = append(events, ev)
 				// The incident has been reported; the failures that made it up must
 				// not be reported a second time as instability.
 				e.recent, e.seen = 0, 0
@@ -312,9 +354,19 @@ func (m *Machine) Observe(c config.Check, r check.Result) []Event {
 		}
 
 		if ev, ok := e.instability(c, event); ok {
+			if impaired != "" {
+				ev.Alert = false
+				ev.SuppressedBy = impaired
+			}
 			events = append(events, ev)
 		}
 		if ev, ok := e.reminder(m.reminders, failed, event); ok {
+			if impaired != "" {
+				ev.Alert = false
+				ev.SuppressedBy = impaired
+			} else {
+				e.DownSuppressed = false
+			}
 			events = append(events, ev)
 		}
 	}
@@ -329,6 +381,40 @@ func (m *Machine) Observe(c config.Check, r check.Result) []Event {
 		m.updated = r.At
 	}
 	return events
+}
+
+// impairedParentLocked returns the first ancestor check that is confirmed
+// down or currently accumulating consecutive failures (avoiding a 1-tick race
+// when a child trips before its parent reaches failure_threshold).
+func (m *Machine) impairedParentLocked(name string, direct []string) string {
+	if len(direct) > 0 && len(m.deps[name]) == 0 {
+		if m.deps == nil {
+			m.deps = map[string][]string{}
+		}
+		m.deps[name] = append([]string(nil), direct...)
+	}
+	parents := direct
+	if len(parents) == 0 {
+		parents = m.deps[name]
+	}
+	if len(parents) == 0 {
+		return ""
+	}
+	visited := map[string]bool{name: true}
+	queue := append([]string(nil), parents...)
+	for len(queue) > 0 {
+		p := queue[0]
+		queue = queue[1:]
+		if visited[p] {
+			continue
+		}
+		visited[p] = true
+		if pe, ok := m.checks[p]; ok && (pe.Status == StatusDown || pe.ConsecutiveFailures > 0) {
+			return p
+		}
+		queue = append(queue, m.deps[p]...)
+	}
+	return ""
 }
 
 func (e *entry) observeUnknown(c config.Check, base Event) []Event {

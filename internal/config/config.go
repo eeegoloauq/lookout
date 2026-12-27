@@ -241,6 +241,11 @@ type Check struct {
 
 	Expect Expect
 
+	// DependsOn names parent checks whose failure suppresses alerts for
+	// this check (for example, an uplink or router check). Probes and
+	// history continue running; only alerting is suppressed.
+	DependsOn []string
+
 	Alert bool
 	// Registration names the domain whose expiry this check implies, or
 	// RegistrationOff to imply none. Empty means "work it out from the

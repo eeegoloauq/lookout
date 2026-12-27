@@ -447,3 +447,85 @@ func TestFormatHeartbeatInABatchStaysOneLine(t *testing.T) {
 		t.Errorf("heartbeat line missing:\n%s", got)
 	}
 }
+
+func TestFormatCollapsesDownAndUpForSameCheck(t *testing.T) {
+	t0 := time.Date(2026, 8, 19, 12, 0, 0, 0, time.UTC)
+
+	t.Run("single check down then up collapses to one recovery line", func(t *testing.T) {
+		in := []state.Event{
+			{Kind: state.EventDown, Check: "WAN", At: t0, Result: check.Result{Err: "no route to host"}},
+			{Kind: state.EventUp, Check: "WAN", At: t0.Add(4 * time.Minute), Downtime: 4 * time.Minute},
+		}
+		got := Format(in)
+		want := "✅ WAN is back, down for 4m"
+		if got != want {
+			t.Fatalf("got %q, want %q", got, want)
+		}
+		if len(in) != 2 {
+			t.Fatalf("Format mutated caller slice")
+		}
+	})
+
+	t.Run("derives downtime from timestamps when up has zero downtime", func(t *testing.T) {
+		got := Format([]state.Event{
+			{Kind: state.EventDown, Check: "WAN", At: t0},
+			{Kind: state.EventUp, Check: "WAN", At: t0.Add(7 * time.Minute)},
+		})
+		if got != "✅ WAN is back, down for 7m" {
+			t.Fatalf("got %q", got)
+		}
+	})
+
+	t.Run("collapses intervening still_down reminders too", func(t *testing.T) {
+		got := Format([]state.Event{
+			{Kind: state.EventDown, Check: "WAN", At: t0},
+			{Kind: state.EventStillDown, Check: "WAN", At: t0.Add(time.Hour), Downtime: time.Hour},
+			{Kind: state.EventUp, Check: "WAN", At: t0.Add(2 * time.Hour), Downtime: 2 * time.Hour},
+		})
+		if got != "✅ WAN is back, down for 2h" {
+			t.Fatalf("got %q", got)
+		}
+	})
+
+	t.Run("mixed batch collapses recovered check while keeping active outage", func(t *testing.T) {
+		got := Format([]state.Event{
+			{Kind: state.EventDown, Check: "WAN", At: t0, Result: check.Result{Err: "timeout"}},
+			{Kind: state.EventDown, Check: "API", At: t0.Add(time.Minute), Result: check.Result{StatusCode: 503}},
+			{Kind: state.EventUp, Check: "WAN", At: t0.Add(4 * time.Minute), Downtime: 4 * time.Minute},
+		})
+		lines := strings.Split(got, "\n")
+		if lines[0] != "\U0001F534 1 down, 1 back up" {
+			t.Fatalf("header = %q\n%s", lines[0], got)
+		}
+		if strings.Count(got, "WAN") != 1 {
+			t.Fatalf("WAN appeared more than once:\n%s", got)
+		}
+		if !strings.Contains(got, "WAN — back after 4m") || !strings.Contains(got, "API — HTTP 503") {
+			t.Fatalf("unexpected batch:\n%s", got)
+		}
+	})
+
+	t.Run("reopened outage after recovery keeps active down", func(t *testing.T) {
+		got := Format([]state.Event{
+			{Kind: state.EventDown, Check: "WAN", At: t0, Result: check.Result{Err: "first"}},
+			{Kind: state.EventUp, Check: "WAN", At: t0.Add(4 * time.Minute), Downtime: 4 * time.Minute},
+			{Kind: state.EventDown, Check: "WAN", At: t0.Add(6 * time.Minute), Result: check.Result{Err: "second"}},
+		})
+		if !strings.HasPrefix(got, "\U0001F534 1 down, 1 back up") {
+			t.Fatalf("reopened outage lost active down:\n%s", got)
+		}
+		if strings.Contains(got, "first") || !strings.Contains(got, "second") {
+			t.Fatalf("expected only second outage and first recovery:\n%s", got)
+		}
+	})
+
+	t.Run("up before down is not collapsed", func(t *testing.T) {
+		got := Format([]state.Event{
+			{Kind: state.EventUp, Check: "WAN", At: t0, Downtime: 10 * time.Minute},
+			{Kind: state.EventDown, Check: "WAN", At: t0.Add(2 * time.Minute), Result: check.Result{Err: "timeout"}},
+		})
+		if !strings.HasPrefix(got, "\U0001F534 1 down, 1 back up") {
+			t.Fatalf("up-before-down was wrongly collapsed:\n%s", got)
+		}
+	})
+}
